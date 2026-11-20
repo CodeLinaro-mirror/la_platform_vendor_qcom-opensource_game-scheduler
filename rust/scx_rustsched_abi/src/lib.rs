@@ -13,6 +13,77 @@
 
 #![no_std]
 
+/// ABI of independently loaded runtime users. Bump when shared runtime
+/// layouts or their lifetime rules change incompatibly.
+pub const PLUGIN_ABI: u32 = 1;
+
+/// The sections that hold the `PluginHeader` of a scheduler that takes
+/// plugins and of a plugin.
+pub const PLUGIN_HOST_SECTION: &str = ".scx.host";
+pub const PLUGIN_SECTION: &str = ".scx.plugin";
+/// The layout of `PluginHeader`.
+pub const PLUGIN_FORMAT: u32 = 2;
+
+/// The callbacks in which the runtime does work of its own, which no
+/// plugin replaces.
+pub const PLUGIN_PROTECTED: [&str; 8] = [
+    "init",
+    "exit",
+    "init_task",
+    "exit_task",
+    "enable",
+    "dequeue",
+    "dispatch",
+    "update_idle",
+];
+
+/// What an object says of itself that its programs and maps do not. The
+/// attributes of scx_rustsched_macros generate it, and the plugin's copy
+/// of the host's identity comes from the library it is built with.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PluginHeader {
+    pub format: u32,
+    /// PLUGIN_ABI of the runtime the object was built with.
+    pub runtime: u32,
+    /// The host's version of its callbacks' duties and its arena layouts.
+    pub contract: u32,
+    pub reserved: u32,
+    /// The scheduler, NUL-terminated as the rest.
+    pub host: [u8; 32],
+    /// The plugin, empty in the host.
+    pub name: [u8; 32],
+    /// What the host lets plugins replace, separated by spaces, empty in a
+    /// plugin: its programs are what it replaces.
+    pub callbacks: [u8; 432],
+}
+
+impl PluginHeader {
+    pub const fn new(contract: u32, host: &str, name: &str, callbacks: &str) -> Self {
+        Self {
+            format: PLUGIN_FORMAT,
+            runtime: PLUGIN_ABI,
+            contract,
+            reserved: 0,
+            host: terminated(host),
+            name: terminated(name),
+            callbacks: terminated(callbacks),
+        }
+    }
+}
+
+const fn terminated<const N: usize>(text: &str) -> [u8; N] {
+    let text = text.as_bytes();
+    assert!(text.len() < N, "too long for the plugin header");
+    let mut bytes = [0; N];
+    let mut index = 0;
+    while index < text.len() {
+        bytes[index] = text[index];
+        index += 1;
+    }
+    bytes
+}
+
 /// Words in the table: the entries below, and room for more.
 pub const WORDS: usize = 64;
 
