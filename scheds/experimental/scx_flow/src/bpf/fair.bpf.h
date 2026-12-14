@@ -22,14 +22,13 @@
  * logarithm so that no single one dominates. A waker and its wakee share
  * part of their score, which keeps a producer and its consumers close.
  *
- * CPU time counts as the work it got done, see flow_work_on(): a
- * millisecond on a core of half the capacity of the fastest, or on a core
- * at half its highest clock, counts as half a millisecond. The charges,
- * the bursts and everything decided from the bursts, such as the latency
- * criticality, the deadline offset and whether a task computes for long,
- * then come out the same whichever core a task ran on and however fast it
- * was clocked. Only the slice is given in the time of the CPU it runs on,
- * see slice.bpf.h.
+ * When the CPUs differ in capacity, CPU time counts as the work it got
+ * done, see flow_work_on(): a millisecond on a core of half the capacity
+ * of the fastest counts as half a millisecond. The charges, the bursts
+ * and everything decided from the bursts, such as the latency criticality,
+ * the deadline offset and whether a task computes for long, then come out
+ * the same whichever core a task ran on. Only the slice is given in the
+ * time of the CPU it runs on, see slice.bpf.h.
  *
  * With --helicoprion, the CPUs are shared between cgroups by their
  * cpu.weight while they compete, that is while busy tasks of at least two
@@ -57,6 +56,20 @@
 static __always_inline bool flow_is_pinned(const struct task_struct *p)
 {
 	return p->nr_cpus_allowed == 1 || is_migration_disabled(p);
+}
+
+/*
+ * @p is a user thread that may only run on one CPU, as a game thread that
+ * was bound with taskset is. That CPU is the only one it can get, so it
+ * owns the CPU, see flow_owner_waits(). Kernel threads bound to a CPU do
+ * not count, as they wake up far too often to move other tasks away. Nor
+ * does a task that was preempted while it had migration disabled, which
+ * the kernel binds to its CPU only until it runs again.
+ */
+static __always_inline bool flow_owns_cpu(const struct task_struct *p)
+{
+	return p->nr_cpus_allowed == 1 && !is_migration_disabled(p) &&
+	       !(p->flags & PF_KTHREAD);
 }
 
 /* Most tasks may run anywhere, which spares a look at their CPU mask. */

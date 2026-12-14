@@ -4,17 +4,19 @@
  *
  * Userspace fills in the topology tables before the program is loaded, so
  * the hot paths look up the LLC, NUMA node and core group of a CPU with a
- * plain array access. The tables also carry the online CPUs, the L3 size of
- * each LLC and the capacity of each CPU. Each CPU publishes what it is
- * running in its own cache line for the preemption and statistics code to
- * read. With --helicoprion, each cgroup also keeps its weight and busy task
- * counts here, and the system keeps the totals and whether the cgroups
- * compete for the CPUs. Each CPU also has a timer that ends slices on time,
- * see slice.bpf.h. The averages that the policy reads are defined in
- * ewma.bpf.h, which also holds the state they keep in the task, in the
- * system statistics and in the state of a CPU. Small helpers at the end of
- * the file read and change this state, so the policy code names what it
- * wants instead of the fields that hold it.
+ * plain array access. The tables also carry the online CPUs, the L3 size
+ * of each LLC and, when the CPUs differ in capacity, the capacity of each
+ * CPU. Each CPU publishes what it is running in its own cache line for the
+ * preemption and statistics code to read. With --helicoprion, each cgroup
+ * also keeps its weight and busy task counts here, and the system keeps
+ * the totals and whether the cgroups compete for the CPUs. Each CPU also
+ * has a timer that ends slices on time, see slice.bpf.h, and each LLC one
+ * that goes off when a waiting task is due, see preempt.bpf.h. The
+ * averages that the policy reads are defined in ewma.bpf.h, which also
+ * holds the state they keep in the task, in the system statistics and in
+ * the state of a CPU. Small helpers at the end of the file read and change
+ * this state, so the policy code names what it wants instead of the fields
+ * that hold it.
  *
  * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
  */
@@ -127,7 +129,8 @@ enum flow_tunables {
 
 	/*
 	 * How long before a latency critical task is due its LLC looks at
-	 * whether it still waits, about what an IPI and a switch take.
+	 * whether it still waits. It covers how late the timer goes off, the
+	 * IPI to the victim and its switch, a few tens of microseconds in all.
 	 */
 	FLOW_DUE_LEAD_NS		= 50000,	/* 50 us */
 
@@ -162,26 +165,25 @@ enum flow_task_flags {
 	FLOW_FLAG_SYNC_WAKEUP		= 1 << 0,
 	FLOW_FLAG_HARDIRQ_WAKEUP	= 1 << 1,
 	FLOW_FLAG_SOFTIRQ_WAKEUP	= 1 << 2,
-	FLOW_FLAG_YIELDED		= 1 << 3,	/* preempted by its own wakee */
-	FLOW_FLAG_WOKE			= 1 << 4,	/* woke up a task since it woke up */
-	FLOW_FLAG_NEW			= 1 << 5,	/* not queued since it joined */
+	/* preempted by its own wakee */
+	FLOW_FLAG_YIELDED		= 1 << 3,
+	/* woke up a task since it woke up */
+	FLOW_FLAG_WOKE			= 1 << 4,
+	/* not queued since it joined */
+	FLOW_FLAG_NEW			= 1 << 5,
 	FLOW_FLAG_GAVE_WAY		= 1 << 6,	/* gave way to a task */
+	/* moved back in its queue once */
+	FLOW_FLAG_MOVED_BACK		= 1 << 7,
 };
 
 #define FLOW_CPUPERF_IDLE	(SCX_CPUPERF_ONE / 2)
-
-/*
- * The least work a CPU is taken to get done per nanosecond, see
- * flow_speed(), and the longest time that is scaled to work and back.
- */
-#define FLOW_SPEED_MIN		(SCX_CPUPERF_ONE / 16)
-#define FLOW_SCALE_NS_MAX	(1ULL << 52)
 
 #include "ewma.bpf.h"
 
 /* How a task is charged while cgroups compete, see flow_refresh_cgrp(). */
 struct flow_cgrp_share {
-	u64	busy_ns;		/* CPU time charged since the last busy count */
+	/* CPU time charged since the last busy count */
+	u64	busy_ns;
 	u32	factor;			/* share of its cgroup */
 	u32	period;			/* cgroup period of the last refresh */
 };
@@ -196,32 +198,43 @@ struct flow_task_ctx {
 	u64	sum_exec_ns;		/* sum_exec_runtime already charged */
 	struct flow_task_ewma	ewma;	/* averages of its bursts and rates */
 	u32	lat_cri;		/* latency criticality */
-	u32	lat_cri_waker;		/* lat_cri of the last waker, until scored */
-	u32	lat_cri_wakee;		/* lat_cri of the last wakee, until scored */
+	/* lat_cri of the last waker, until scored */
+	u32	lat_cri_waker;
+	/* lat_cri of the last wakee, until scored */
+	u32	lat_cri_wakee;
 	u32	flags;			/* FLOW_FLAG_* */
-	s32	pinned_cpu;		/* CPU whose nr_pinned counts this task */
-	u32	sync_score;		/* how reliably it sleeps after waking others */
+	/* CPU whose nr_pinned counts this task */
+	s32	pinned_cpu;
+	/* how reliably it sleeps after waking others */
+	u32	sync_score;
 	u64	due_clk;		/* when it should run, 0 once it ran */
 	u64	score_clk;		/* when last scored at a CPU hand-off */
 	struct flow_cgrp_share	cgrp;	/* charge while cgroups compete */
-	s32	last_waker;		/* pid of the task that last woke it up */
+	/* pid of the task that last woke it up */
+	s32	last_waker;
 	u32	yield_ns;		/* burst forgiven since waking */
 };
 
 struct flow_cpu_state {
-	u64	est_stopping_clk;	/* expected stop of curr, 0 if not a victim */
-	u64	idle_start_clk;		/* when the CPU ran out of work, 0 if busy */
+	/* expected stop of curr, 0 if not a victim */
+	u64	est_stopping_clk;
+	/* when the CPU ran out of work, 0 if busy */
+	u64	idle_start_clk;
 	u64	cpuperf_commit_clk;	/* when the perf target was last sent */
-	u64	sum_lat_cri;		/* lat_cri of tasks started this period */
-	u64	burst_start_clk;	/* when curr would have woken up, had it run throughout */
+	/* lat_cri of tasks started this period */
+	u64	sum_lat_cri;
+	/* when curr would have woken up, had it run throughout */
+	u64	burst_start_clk;
 	u32	nr_sched;		/* tasks started this period */
-	u32	max_lat_cri;		/* highest lat_cri started this period */
+	/* highest lat_cri started this period */
+	u32	max_lat_cri;
 	u32	lat_cri;		/* lat_cri of curr */
 	u32	nr_pinned;		/* pinned tasks waiting for this CPU */
 	u32	cpuperf_cur;		/* last perf target sent */
 	u32	idled;			/* went idle this period */
 	u32	busy;			/* never went idle in the last period */
-	u64	handoff_clk;		/* when a wakee last took this CPU over */
+	/* when a wakee last took this CPU over */
+	u64	handoff_clk;
 	u64	slice_end_clk;		/* slice timer deadline, 0 if unset */
 	u64	lat_crit_clk;		/* last start of a critical task */
 	u32	fast_wake;		/* keep out of deep idle, pmqos.rs */
@@ -242,7 +255,8 @@ struct flow_cgrp_ctx {
 	u32	weight;			/* cpu.weight */
 	u32	period;			/* cgroup period that nr_busy counts */
 	u32	nr_busy;		/* busy tasks counted in that period */
-	u32	nr_busy_prev;		/* busy tasks counted in the period before */
+	/* busy tasks counted in the period before */
+	u32	nr_busy_prev;
 };
 
 /*
@@ -252,11 +266,13 @@ struct flow_cgrp_ctx {
  * tasks in at least two cgroups, and more of them than CPUs.
  */
 struct flow_cgrp_stat {
-	u64	weight_sum;		/* weight of the cgroups with a busy task */
+	/* weight of the cgroups with a busy task */
+	u64	weight_sum;
 	u64	weight_sum_prev;	/* the same for the period before */
 	u32	nr_busy;		/* busy tasks in this period */
 	u32	nr_busy_prev;		/* busy tasks in the period before */
-	u32	nr_groups;		/* cgroups with a busy task in this period */
+	/* cgroups with a busy task in this period */
+	u32	nr_groups;
 	u32	active;			/* the cgroups compete in this period */
 	u32	period;			/* number of the period being counted */
 } __attribute__((aligned(64)));
@@ -264,7 +280,8 @@ struct flow_cgrp_stat {
 struct flow_sys_stat {
 	u64	nr_queued;		/* tasks waiting in flow DSQs */
 	struct flow_lat_ewma	lat;	/* lat_cri of the tasks that ran */
-	u64	thr_lat_cri;		/* lat_cri needed to preempt another task */
+	/* lat_cri needed to preempt another task */
+	u64	thr_lat_cri;
 	u64	saturated;		/* no CPU was idle while tasks waited */
 } __attribute__((aligned(64)));
 
@@ -275,19 +292,20 @@ const volatile u32 flow_nr_cpus = 1;
 const volatile u32 flow_nr_usable = 1;	/* online CPUs, see the loader */
 const volatile u32 flow_nr_llcs = 1;
 const volatile u32 flow_nr_groups;
-const volatile u32 flow_cpu_ids[FLOW_MAX_CPUS];	/* online CPUs, see flow_nr_usable */
+/* online CPUs, see flow_nr_usable */
+const volatile u32 flow_cpu_ids[FLOW_MAX_CPUS];
 const volatile u32 flow_cpu_llc[FLOW_MAX_CPUS];
 const volatile u32 flow_cpu_group[FLOW_MAX_CPUS];
-const volatile u32 flow_cpu_sibling[FLOW_MAX_CPUS];	/* the CPU itself without SMT */
+/* the CPU itself without SMT */
+const volatile u32 flow_cpu_sibling[FLOW_MAX_CPUS];
 const volatile u32 flow_llc_node[FLOW_MAX_LLCS];
 const volatile u32 flow_llc_kb[FLOW_MAX_LLCS];
 
 /*
  * Set when the CPUs differ in capacity, as on hybrid processors, see
- * capacity.rs. flow_cpu_cap holds the capacity of each CPU, where the
- * fastest has SCX_CPUPERF_ONE, and every CPU has that when they are alike.
- * Placement by capacity checks flow_hybrid first, so the verifier drops it
- * on other machines.
+ * capacity.rs. flow_cpu_cap then holds the capacity of each CPU, where the
+ * fastest has SCX_CPUPERF_ONE. Every path that looks at capacities checks
+ * flow_hybrid first, so the verifier drops them on other machines.
  */
 const volatile bool flow_hybrid;
 const volatile u32 flow_cpu_cap[FLOW_MAX_CPUS];
@@ -374,6 +392,8 @@ struct {
 struct flow_due_timer {
 	struct bpf_timer timer;
 	u64	armed_clk;		/* when it goes off, 0 if unset */
+	/* a latency critical task started late */
+	u32	late;
 };
 
 struct {
@@ -407,7 +427,7 @@ static __always_inline bool flow_cpu_valid(s32 cpu)
 	return cpu >= 0 && (u32)cpu < flow_nr_cpus && (u32)cpu < FLOW_MAX_CPUS;
 }
 
-/* The capacity of @cpu, SCX_CPUPERF_ONE for the fastest. */
+/* With flow_hybrid: the capacity of @cpu, SCX_CPUPERF_ONE for the fastest. */
 static __always_inline u32 flow_capacity(s32 cpu)
 {
 	return flow_cpu_cap[cpu];
